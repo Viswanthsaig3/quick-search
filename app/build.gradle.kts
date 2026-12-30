@@ -158,8 +158,8 @@ android {
     buildTypes {
         debug {
             applicationIdSuffix = ".debug"
-            isDebuggable = true
-            isJniDebuggable = true
+            isDebuggable = false // timing build: lets ART compile it like a release
+            isJniDebuggable = false
             isMinifyEnabled = false
             resValue("string", "app_name", "QS Debug")
         }
