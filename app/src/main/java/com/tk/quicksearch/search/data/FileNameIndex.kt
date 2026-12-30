@@ -65,6 +65,10 @@ internal class FileNameIndex(
         val normalizedName: String,
     )
 
+    // One 64-bit summary per name of its adjacent letter pairs, so a scan can skip most names with a
+    // single comparison instead of searching the text twice.
+    private val nameSignatures = LongArray(normalizedNames.size) { nameSignature(normalizedNames[it]) }
+
     // Lazily cached FuzzyMatcher.PreparedText for the newest files inspected by fuzzy search,
     // avoiding re-tokenizing the same 500 filenames on every keystroke.
     @Volatile
@@ -134,9 +138,11 @@ internal class FileNameIndex(
         val singleToken = if (tokenCount == 1) queryTokens[0] else null
         val compactQuery = if (tokenCount == 1) queryTokens[0] else queryTokens.joinToString("")
         val extensionSuffix = extension?.let { ".${SearchTextNormalizer.normalizeForSearch(it)}" }
+        val requiredSignature = requiredSignature(queryTokens)
         val results = ArrayList<Long>(minOf(limit, 64))
         for (index in ids.indices) {
             if (index and CANCELLATION_CHECK_MASK == 0) cancellationSignal?.throwIfCanceled()
+            if (nameSignatures[index] and requiredSignature != requiredSignature) continue
             val flag = flags[index].toInt()
             val folder = (flag and FLAG_IS_FOLDER) != 0
             val name = normalizedNames[index]
@@ -178,6 +184,7 @@ internal class FileNameIndex(
         val singleToken = if (tokenCount == 1) queryTokens[0] else null
         val compactQuery = if (tokenCount == 1) queryTokens[0] else queryTokens.joinToString("")
         val extensionSuffix = filter.extensionSuffix
+        val requiredSignature = requiredSignature(queryTokens)
         val matchedIndices = IntArray(minOf(prefetchLimit, ids.size))
         var matchCount = 0
 
@@ -186,6 +193,7 @@ internal class FileNameIndex(
                 cancellationSignal?.throwIfCanceled()
                 ensureActive()
             }
+            if (nameSignatures[index] and requiredSignature != requiredSignature) continue
             val flag = flags[index].toInt()
             // Match provider type rule: extension queries require the suffix; others require folder or dot.
             if (extensionSuffix == null && (flag and (FLAG_IS_FOLDER or FLAG_HAS_DOT)) == 0) continue
@@ -415,6 +423,9 @@ internal class FileNameIndex(
 
         // Past this size the index costs more memory than the provider scan is worth.
         private const val MAX_INDEXED_FILES = 150_000
+
+        // Fibonacci hashing; the top 6 bits of the product pick one of 64 signature bits.
+        private const val SIGNATURE_HASH_MULTIPLIER = -0x61c88647
 
         private const val FILE_TYPE_MASK = FileNameIndexFlags.FILE_TYPE_MASK
         private const val FLAG_IS_FOLDER = FileNameIndexFlags.FLAG_IS_FOLDER
@@ -662,6 +673,33 @@ internal class FileNameIndex(
                 runCatching { contentResolver.registerContentObserver(filesUri, true, observer) }.isSuccess
             // Without an observer the TTL alone bounds staleness; retry registration next search.
             if (!registered) isObserverRegistered.set(false)
+        }
+
+        /**
+         * Bit set of the hashed adjacent character pairs in [text], ignoring file-name separators.
+         * A name that [matchesName] accepts holds every pair of every query token, with or without
+         * separators in between, so a missing bit proves the name can't match. Hash collisions only
+         * let extra names through to the real check.
+         */
+        internal fun nameSignature(text: String): Long {
+            var signature = 0L
+            var previous = -1
+            for (char in text) {
+                if (isFileNameSeparator(char)) continue
+                if (previous >= 0) {
+                    val hash = (previous * 31 + char.code) * SIGNATURE_HASH_MULTIPLIER
+                    signature = signature or (1L shl (hash ushr 26))
+                }
+                previous = char.code
+            }
+            return signature
+        }
+
+        /** The bits a name must have to match all of [queryTokens]; 0 when every name must be checked. */
+        private fun requiredSignature(queryTokens: List<String>): Long {
+            var signature = 0L
+            for (i in queryTokens.indices) signature = signature or nameSignature(queryTokens[i])
+            return signature
         }
 
         private fun matchesName(
