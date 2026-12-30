@@ -58,7 +58,6 @@ internal class ContactSearchEntry(
 internal object ContactSearchSnapshot {
     // The observer catches real changes; the TTL only bounds staleness if it failed to register.
     private const val MAX_AGE_MILLIS = 30L * 60L * 1000L
-    private const val CONTACT_FUZZY_CANDIDATE_BUFFER_MULTIPLIER = 10
 
     private class Cached(
         val entries: List<ContactSearchEntry>,
@@ -314,16 +313,11 @@ internal object ContactSearchSnapshot {
             } else {
                 emptySet()
             }
-        val fuzzyCandidateBudget =
-            minOf(
-                fuzzyCandidateLimit,
-                (remainingSlots * CONTACT_FUZZY_CANDIDATE_BUFFER_MULTIPLIER).coerceAtLeast(remainingSlots),
-            )
-        if (fuzzyCandidateBudget <= 0) return results
+        if (fuzzyCandidateLimit <= 0) return results
 
         val preparedQuery = FuzzyMatcher.prepareText(queryContext.normalizedQuery)
         val fuzzyMatches = ArrayList<ScoredEntry>(minOf(remainingSlots, 16))
-        var inspectedCandidates = 0
+        // Entries are in name order, so stopping early would hide typo matches late in the alphabet.
         for (i in entries.indices) {
             if ((i and 127) == 0) ensureActive()
             val entry = entries[i]
@@ -331,7 +325,6 @@ internal object ContactSearchSnapshot {
             if (hasExcluded && contactId in excludedContactIds) continue
             if (exactContactIds.isNotEmpty() && contactId in exactContactIds) continue
 
-            inspectedCandidates++
             val nickname = if (hasNicknames) contactNicknames[contactId] else null
             val preparedNickname = nickname?.let { textCache.prepare(it) }
             val fuzzyNickname = preparedNickname?.let { textCache.prepareFuzzy(it.normalized) }
@@ -353,7 +346,6 @@ internal object ContactSearchSnapshot {
             ) {
                 fuzzyMatches.add(ScoredEntry(entry, fuzzyScore))
             }
-            if (inspectedCandidates >= fuzzyCandidateBudget) break
         }
 
         if (fuzzyMatches.size > 1) {
